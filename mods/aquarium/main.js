@@ -4,14 +4,20 @@
 // Prompts typed straight into an agent drop food too.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { agents, theme, hc, notify, settings, window, run, checking } from "herdr";
+import { agents, spaces, terminals, panes, theme, hc, notify, settings, window, run, checking, exec } from "herdr";
+import { sameRoot, spaceModel, statusLabel } from "./space-model.js";
+import { dockPullRequests, loadPullRequests, openPullRequest, pullRequestStatus } from "./pull-requests.js";
 
 const CELL = 14; // px, square tiles
 const TICK = 83; // ms, about 12 fps
 const NODES = 18;
 const RAMP = ":;t%SX8#@";
 const EDGE = ".',`";
+const PR_INTERVAL = 60_000;
 const SEND_AFTER = 6000; // send anyway if the food isn't eaten by then (tank hidden, say)
+const CHOMP_SNAP = 0.19;
+const CHOMP_FADE = 0.48;
+const BITE_RED = [255, 36, 69];
 
 // How each agent status swims: cells per second, turn rate, depth to settle at.
 const SWIM = {
@@ -41,16 +47,53 @@ const mix = (a, b, t) => {
   }
   return c;
 };
+const readSpace = () => spaceModel(spaces(), agents(), terminals(), panes());
+const projectLabel = (project) => project?.name || "No project selected";
+const sessionTint = (t, state) => t[state] ?? t.dim;
+const prTint = (t, pr) => ({ draft: t.dim, review: t.done, changes: t.blocked, approved: t.working }[pr.state] ?? t.accent);
+
 const angleTo = (from, to) => Math.atan2(to.y - from.y, to.x - from.x);
 const wrapAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const localPoint = (origin, tx, ty, along, across) => ({
+  x: origin.x + tx * along - ty * across,
+  y: origin.y + ty * along + tx * across,
+});
+
+function paintChomp(put, pellet, shark, bg) {
+  if (!pellet.bite) return;
+  const { bite, t } = pellet;
+  const tx = Math.cos(bite.heading), ty = Math.sin(bite.heading);
+  const snapping = t < CHOMP_SNAP;
+  if (snapping && shark) {
+    const opening = t < 0.1 ? 1.45 : 0.85;
+    const jaw = mix(bg, BITE_RED, 0.67);
+    const mouth = localPoint(shark.head, tx, ty, 0.7, 0);
+    put(mouth.x, mouth.y, 8.2, { bg: "#370914", fg: "#ffc9ce", ch: "=" });
+    for (const side of [-1, 1]) {
+      const tooth = localPoint(shark.head, tx, ty, 1.3, side * opening);
+      put(tooth.x, tooth.y, 8.3, { bg: jaw, fg: "#fff1ee", ch: "^" });
+    }
+  }
+  const rays = snapping ? 9 : 4;
+  for (let i = 0; i < rays; i++) {
+    const a = i * 2.399963;
+    const radius = 2.25 + t * (3 + 5 * hash(pellet.id, i));
+    const spark = localPoint(bite, tx, ty, 1.2 + Math.cos(a) * radius, Math.sin(a) * radius * 0.8);
+    put(spark.x, spark.y, 7.5, {
+      bg: snapping && i % 3 === 0 ? mix(bg, BITE_RED, 0.42) : undefined,
+      fg: snapping ? (i % 3 === 0 ? "#ffadb9" : "#ff2445") : mix(bg, BITE_RED, 0.55 * (1 - t / CHOMP_FADE)),
+      ch: snapping ? "*!+"[i % 3] : ".",
+    });
+  }
+}
 
 // Body half-width along the spine, u = 0 at the nose, 1 at the tail.
 const girth = (u) => Math.max(0.3, Math.sin(Math.PI * Math.pow(u, 0.55)));
 
 function newShark(address, cols, rows) {
   const seed = [...address].reduce((h, c) => h * 31 + c.charCodeAt(0), 7);
-  const head = { x: hash(seed, 1) * cols, y: hash(seed, 2) * rows };
+  const head = { x: (0.2 + 0.62 * hash(seed, 1)) * cols, y: (0.25 + 0.54 * hash(seed, 2)) * rows };
   const heading = hash(seed, 3) * Math.PI * 2;
   return {
     address, seed, head, heading, z: 0.3, phase: 0,
@@ -68,25 +111,121 @@ export default class Aquarium extends View {
     this.pellets = [];
     this.fish = Array.from({ length: 26 }, (_, i) => ({ x: hash(i, 9) * 80, y: hash(i, 8) * 18, vx: 2.5, vy: 0 }));
     this.prev = null; // address -> status, to spot prompts typed straight into an agent
-    this.target = null; // the shark whose chat is open; typed prompts go to it
+    this.target = null;
+    this.exposedTab = null;
+    this.drafts = new Map();
+    this.project = readSpace();
+    this.prState = { state: "loading", items: [], note: "" };
+    this.prGeneration = 0;
+    this.openDocks = new Set();
+    this.nextPrAt = 0;
+    this.syncSharks(this.project.roots);
     if (!checking()) run("layout.hide", { id: "chat" });
     this.seq = 0;
     this.last = Date.now();
     this.input = InputState.new({ placeholder: "drop a prompt in the tank\u2026" });
     this.input.on("submit", (_e, cx) => { this.feedFromInput(); cx.notify(); });
+    if (checking()) return;
     cx.timer.every(TICK, (cx) => {
       const now = Date.now();
       const dt = Math.min(0.25, (now - this.last) / 1000);
       this.last = now;
-      if (window() && !window().visible) return;
-      this.step(dt, now);
+      const model = readSpace();
+      this.syncSpace(model);
+      const shown = window()?.visible !== false;
+      if (shown || this.nextPrAt === 0) this.refreshPullRequests(model, now);
+      if (!shown) return;
+      this.step(model, dt, now);
       cx.notify();
     });
   }
 
-  // Opens that shark's chat beside the tank, or closes it (null, or the open one again).
-  select(address) {
+  syncSharks(list) {
+    const live = new Set(list.map((agent) => agent.address));
+    for (const a of list) if (!this.sharks.has(a.address)) this.sharks.set(a.address, newShark(a.address, this.cols, this.rows));
+    for (const address of this.sharks.keys()) if (!live.has(address)) this.sharks.delete(address);
+  }
+
+  syncSpace(model) {
+    if (model.key === this.project.key) {
+      this.project = model;
+      this.syncSharks(model.roots);
+      return;
+    }
+    if (this.project.key) {
+      const draft = this.input.value();
+      if (draft) this.drafts.set(this.project.key, draft);
+      else this.drafts.delete(this.project.key);
+      if (this.drafts.size > 24) this.drafts.delete(this.drafts.keys().next().value);
+    }
+    const unsent = this.pellets.filter((pellet) => !pellet.sent);
+    if (unsent.length) {
+      const texts = unsent.map((pellet) => pellet.text).filter(Boolean);
+      this.drafts.set(this.project.key, [...texts, this.drafts.get(this.project.key)].filter(Boolean).join("\n"));
+      notify({ title: "Aquarium kept your unsent feed as a draft", body: "It was not sent after leaving its Space.", level: "warning" });
+    }
+    this.project = model;
+    this.input.set_value(this.drafts.get(model.key) ?? "");
+    this.sharks.clear();
+    this.syncSharks(model.roots);
+    this.pellets = [];
+    this.prev = null;
+    this.target = null;
+    this.hideTab();
+    this.prGeneration++;
+    this.prState = { state: "loading", items: [], note: "" };
+    this.nextPrAt = 0;
+    run("layout.hide", { id: "chat" });
+  }
+
+  refreshPullRequests(model, now) {
+    if (checking() || !model.space || now < this.nextPrAt) return;
+    this.nextPrAt = now + PR_INTERVAL;
+    const generation = ++this.prGeneration;
+    loadPullRequests(exec, model.space).then((result) => {
+      if (generation === this.prGeneration && readSpace().key === model.key) this.prState = result;
+    }).catch(() => {
+      if (generation === this.prGeneration && readSpace().key === model.key) {
+        this.prState = { state: "unavailable", items: [], note: "Could not load pull requests." };
+      }
+    });
+  }
+
+  toggleReviewDock(key) {
+    if (!key || readSpace().key !== key) return;
+    if (this.openDocks.delete(key)) return;
+    this.openDocks.add(key);
+    if (this.openDocks.size > 24) this.openDocks.delete(this.openDocks.values().next().value);
+  }
+
+  openPr(project, pr) {
+    if (checking() || readSpace().key !== project || !this.prState.items.some((item) => item.url === pr.url)) return;
+    openPullRequest(exec, pr).then((opened) => {
+      if (!opened) notify({ title: "Could not open that pull request", level: "warning" });
+    });
+  }
+
+  hideTab() {
+    if (!this.exposedTab) return;
+    this.exposedTab = null;
+    run("layout.hide", { id: "main" });
+  }
+
+  openTab(id, project) {
+    const model = readSpace();
+    if (checking() || model.key !== project || !model.retainedTabs.some((tab) => tab.id === id)) return;
+    this.target = null;
+    run("layout.hide", { id: "chat" });
+    this.exposedTab = id;
+    run("tab.select", { id });
+    run("layout.show", { id: "main" });
+  }
+
+  select(address, project) {
+    const current = readSpace();
+    if (checking() || current.key !== project || (address && !sameRoot(current, project, address))) return;
     this.target = address === this.target ? null : address;
+    this.hideTab();
     if (!this.target) return run("layout.hide", { id: "chat" });
     run("agent.focus", { terminal: this.target });
     run("layout.show", { id: "chat" });
@@ -108,7 +247,9 @@ export default class Aquarium extends View {
 
   feedFromInput() {
     const text = this.input.value().trim();
-    const list = agents();
+    const model = readSpace();
+    if (checking() || this.project.key !== model.key) return;
+    const list = model.roots;
     const shark = list.find((a) => a.address === this.target)
       ?? list.find((a) => a.status === "idle" || a.status === "done")
       ?? list[0];
@@ -122,23 +263,20 @@ export default class Aquarium extends View {
     const s = this.sharks.get(address);
     const ahead = s ? { x: s.head.x + Math.cos(s.heading) * 9, y: s.head.y + Math.sin(s.heading) * 9 } : { x: this.cols / 2, y: this.rows / 2 };
     const at = { x: Math.min(this.cols - 3, Math.max(2, ahead.x)), y: Math.min(this.rows - 2, Math.max(2, ahead.y)) };
-    this.pellets.push({ id: ++this.seq, address, text, stage: "fly", t: 0, age: 0, from: { x: this.cols / 2, y: 0 }, at, sent: !text });
+    this.pellets.push({ id: ++this.seq, project: this.project.key, address, text, stage: "fly", t: 0, age: 0, from: { x: this.cols / 2, y: 0 }, at, sent: !text });
   }
 
   send(p) {
-    if (p.sent) return;
+    if (p.sent || checking() || !sameRoot(readSpace(), p.project, p.address)) return;
     p.sent = true;
     hc(["send", p.address, p.text]).then((r) => {
       if (r.code) notify({ title: `${p.address} didn't take the food`, body: r.stderr.trim(), level: "warning" });
     });
   }
 
-  step(dt, now) {
-    const list = agents();
-    const live = new Set(list.map((a) => a.address));
-    for (const a of list) if (!this.sharks.has(a.address)) this.sharks.set(a.address, newShark(a.address, this.cols, this.rows));
-    for (const k of [...this.sharks.keys()]) if (!live.has(k)) this.sharks.delete(k);
-    if (this.target && !live.has(this.target)) this.select(null);
+  step(model, dt, now) {
+    const list = model.roots;
+    if (this.target && !list.some((agent) => agent.address === this.target)) this.select(null, model.key);
 
     if (this.prev) {
       for (const a of list) {
@@ -156,7 +294,7 @@ export default class Aquarium extends View {
       else if (p.stage === "splash" && p.t > 0.45) { p.stage = "sink"; p.t = 0; }
       if (p.age > SEND_AFTER) this.send(p);
     }
-    this.pellets = this.pellets.filter((p) => !(p.stage === "eaten" && p.t > 0.5) && p.age < 15000);
+    this.pellets = this.pellets.filter((p) => !(p.stage === "eaten" && p.t >= CHOMP_FADE) && p.age < 15000);
 
     for (const a of list) this.swim(this.sharks.get(a.address), a.status, dt, now);
     this.school(dt);
@@ -199,6 +337,7 @@ export default class Aquarium extends View {
     if (food && dist(s.head, food.at) < 1.6) {
       food.stage = "eaten";
       food.t = 0;
+      food.bite = { ...s.head, heading: s.heading };
       this.send(food);
     }
   }
@@ -211,7 +350,7 @@ export default class Aquarium extends View {
       f.vy += (drift.y - f.vy) * dt * 0.6;
       for (const s of this.sharks.values()) {
         const d = dist(f, s.head);
-        if (d < 6) { f.vx += ((f.x - s.head.x) / d) * 14 * dt; f.vy += ((f.y - s.head.y) / d) * 14 * dt; }
+        if (d > 0 && d < 6) { f.vx += ((f.x - s.head.x) / d) * 14 * dt; f.vy += ((f.y - s.head.y) / d) * 14 * dt; }
       }
       f.x = (f.x + f.vx * dt + this.cols) % this.cols;
       f.y = (f.y + f.vy * dt + this.rows) % this.rows;
@@ -219,7 +358,7 @@ export default class Aquarium extends View {
   }
 
   // Every occupied cell: { bg, fg, ch, z }. The nearest thing (highest z) wins a cell.
-  paint(list) {
+  paint(list, children, project) {
     const t = theme();
     const bg = rgb(t.background);
     const { cols, rows } = this;
@@ -301,11 +440,30 @@ export default class Aquarium extends View {
       }
     }
 
+    const follow = new Map();
+    for (const child of children) {
+      const shark = this.sharks.get(child.parent);
+      if (!shark) continue;
+      const order = follow.get(child.parent) ?? 0;
+      follow.set(child.parent, order + 1);
+      const tail = shark.nodes.at(-1);
+      const side = order % 2 ? 1 : -1;
+      const trailing = 2 + Math.floor(order / 2) * 1.4;
+      const sway = side * (1.2 + 0.4 * Math.sin(shark.phase * 0.6 + order));
+      const x = tail.x - Math.cos(shark.heading) * trailing + Math.sin(shark.heading) * sway;
+      const y = tail.y - Math.sin(shark.heading) * trailing - Math.cos(shark.heading) * sway;
+      const forward = Math.cos(shark.heading) > 0 ? 1 : -1;
+      const tint = sessionTint(t, child.status);
+      put(x, y, shark.z + 1.2, { fg: tint, ch: "o" });
+      put(x - forward, y, shark.z + 1.2, { fg: tint, ch: forward > 0 ? ">" : "<" });
+    }
+
     const warm = rgb(t.done);
     const accent = rgb(t.accent);
     const feeding = this.pellets.some((p) => p.stage === "fly");
     [-1, 0, 1].forEach((dx, i) => put(cols / 2 + dx, 0, 9, { bg: mix(bg, accent, feeding ? 0.55 : 0.25), fg: mix(bg, accent, 1), ch: "[\u2261]"[i] }));
     for (const p of this.pellets) {
+      if (p.project !== project) continue;
       if (p.stage === "fly") {
         const h = Math.min(1, p.t / 0.5);
         const x = p.from.x + (p.at.x - p.from.x) * h, y = p.from.y + (p.at.y - p.from.y) * h;
@@ -318,7 +476,7 @@ export default class Aquarium extends View {
       } else if (p.stage === "sink") {
         put(p.at.x, p.at.y, 0.9, { bg: mix(bg, warm, 0.2), fg: mix(bg, warm, 1 - Math.min(0.6, p.t / 8)), ch: "\u2022" });
       } else if (p.stage === "eaten") {
-        for (let i = 0; i < 6; i++) put(p.at.x + Math.cos(i) * p.t * 6, p.at.y + Math.sin(i) * p.t * 4, 7, { fg: mix(bg, warm, 1 - p.t * 2), ch: "*" });
+        paintChomp(put, p, this.sharks.get(p.address), bg);
       }
     }
     return [...cells.values()];
@@ -326,38 +484,72 @@ export default class Aquarium extends View {
 
   render() {
     const t = theme();
-    const list = agents();
-    const cells = this.paint(list);
+    const model = readSpace();
+    const { roots: list, key } = model;
+    const current = key === this.project.key;
+    const prs = current ? this.prState : { state: "loading", items: [], note: "" };
+    const cells = this.paint(current ? list : [], current ? model.children : [], key);
     const tile = (c) => h_flex().absolute().left(c.x * CELL).top(c.y * CELL).w(CELL - 1).h(CELL - 1).rounded(3).justify_center()
       .when(Boolean(c.bg), (el) => el.bg(c.bg)).when(Boolean(c.ch), (el) => el.text_color(c.fg).child(c.ch));
 
-    const labels = list.map((a) => {
+    const labels = (current ? list : []).map((a) => {
       const s = this.sharks.get(a.address);
       if (!s) return null;
       const top = Math.min(...s.nodes.map((n) => n.y)) - (2.6 + 1.3 * s.z);
-      const x = Math.min(this.cols - 10, Math.max(0, s.head.x - 2)), y = top < 0 ? Math.max(...s.nodes.map((n) => n.y)) + 3 : top;
-      return div().absolute().left(x * CELL).top(y * CELL).text_size(11).text_color(t[a.status] ?? t.foreground).whitespace_nowrap()
-        .child(`${a.pane_name ?? a.program?.name ?? a.address} \u00b7 ${a.status}`);
+      const title = `${a.label} \u00b7 ${statusLabel(a.status)}`;
+      const labelWidth = Math.min(220, Math.max(title.length, a.task.length) * 7 + 8, this.cols * CELL - 8);
+      const x = Math.max(4, Math.min(this.cols * CELL - labelWidth - 4, (s.head.x - 2) * CELL));
+      const y = top < 0 ? Math.max(...s.nodes.map((n) => n.y)) + 3 : top;
+      return v_flex().absolute().left(x).top(y * CELL).max_w(labelWidth).text_color(t[a.status] ?? t.foreground)
+        .child(div().truncate().text_size(11).child(title))
+        .when(Boolean(a.task), (el) => el.child(div().truncate().text_color(t.muted).text_size(10).child(a.task)));
     }).filter(Boolean);
-    const foodLabels = this.pellets.filter((p) => p.text && p.stage !== "eaten").map((p) =>
+    const foodLabels = this.pellets.filter((p) => p.project === key && p.text && p.stage !== "eaten").map((p) =>
       div().absolute().left(Math.min(this.cols - 12, p.at.x + 1) * CELL).top((p.at.y + 0.8) * CELL).text_size(10.5).text_color(t.done).whitespace_nowrap()
         .child(p.text.length > 32 ? p.text.slice(0, 31) + "\u2026" : p.text));
 
-    const chips = list.map((a) => {
-      const picked = this.target === a.address;
-      return h_flex().id(`chip-${a.address}`).h(20).px(8).gap(6).items_center().rounded(10).cursor_pointer().text_size(11.5)
-        .border_1().border_color(picked ? t[a.status] ?? t.accent : t.border).when(picked, (el) => el.bg(t.selected))
-        .hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => { this.select(a.address); cx.notify(); })
-        .child(div().w(7).h(7).rounded(4).bg(t[a.status] ?? t.foreground))
-        .child(div().text_color(t.foreground).child(`${a.address} \u00b7 ${a.status}`));
+    const sessions = list.map((agent) => {
+      const picked = current && this.target === agent.address;
+      const color = sessionTint(t, agent.status);
+      return v_flex().id(`session-${agent.address}`).px(8).py(6).gap(2).rounded(6).cursor_pointer()
+        .when(picked, (el) => el.bg(t.selected))
+        .hover((el) => el.bg(t.hover))
+        .on_click((_e, cx) => { this.select(agent.address, key); cx.notify(); })
+        .child(div().font_semibold().text_size(12).truncate().child(agent.label))
+        .child(h_flex().gap(5).items_center().text_size(10.5).text_color(color)
+          .child(div().w(6).h(6).rounded(3).bg(color)).child(statusLabel(agent.status)))
+        .when(Boolean(agent.task), (el) => el.child(div().truncate().text_color(t.muted).text_size(10.5).child(agent.task)));
     });
+    const tabRows = model.retainedTabs.map((tab) =>
+      h_flex().id(`retained-${tab.id}`).px(8).py(5).gap(5).rounded(6).cursor_pointer().items_center().text_size(11)
+        .when(current && this.exposedTab === tab.id, (el) => el.bg(t.selected))
+        .hover((el) => el.bg(t.hover))
+        .on_click((_e, cx) => { this.openTab(tab.id, key); cx.notify(); })
+        .child(div().truncate().flex_1().child(tab.label)).child(div().text_color(t.dim).child("\u2192")));
+    const ended = model.ended.map((agent) =>
+      v_flex().id(`ended-${agent.address}`).px(8).py(5).gap(2).text_size(11).text_color(t.dim)
+        .child(div().truncate().child(agent.label))
+        .child(div().text_size(10).child("Ended / history unavailable"))
+        .when(Boolean(agent.task), (el) => el.child(div().truncate().text_size(10).child(agent.task))));
+    const rail = v_flex().id("aquarium-session-rail").w(164).flex_none().min_h(0).bg(t.chrome).border_r_1().border_color(t.border)
+      .child(v_flex().px(12).py(9).gap(2).border_b_1().border_color(t.border)
+        .child(div().text_size(10).text_color(t.dim).child("PROJECT"))
+        .child(div().font_semibold().truncate().text_size(13).child(projectLabel(model.space))))
+      .child(div().relative().flex_1().min_h(0).child(
+        v_flex().id("aquarium-rail-scroll").absolute().inset_0().overflow_y_scroll().p(4).gap(2)
+          .child(div().px(8).pt(7).pb(2).text_color(t.dim).text_size(10).child(`SESSIONS / ${list.length}`))
+          .children(sessions)
+          .when(!sessions.length, (el) => el.child(div().px(8).py(5).text_color(t.dim).text_size(11).child("No running agent sessions.")))
+          .when(tabRows.length > 0, (el) => el
+            .child(div().px(8).pt(6).text_color(t.dim).text_size(10).child("PROJECT TABS")).children(tabRows))
+          .when(ended.length > 0, (el) => el
+            .child(div().px(8).pt(6).text_color(t.dim).text_size(10).child("ENDED")).children(ended))));
 
     const tank = div().id("water").relative().cursor_pointer()
-      .on_mouse_down("left", (e, cx) => { this.select(this.sharkAt(e)); cx.notify(); }).flex_1().min_h(0).overflow_hidden().font_family("JetBrains Mono").text_size(10.5)
+      .on_mouse_down("left", (e, cx) => { this.select(this.sharkAt(e), key); cx.notify(); }).flex_1().min_h(0).overflow_hidden().font_family("JetBrains Mono").text_size(10.5)
       .on_size_change((size, cx) => {
         const zoom = Number(settings().zoom) || 1;
-        const cols = Math.max(20, Math.floor(size.width / zoom / CELL)), rows = Math.max(8, Math.floor(size.height / zoom / CELL));
+        const cols = Math.max(8, Math.floor(size.width / zoom / CELL)), rows = Math.max(8, Math.floor(size.height / zoom / CELL));
         if (cols !== this.cols || rows !== this.rows) { this.cols = cols; this.rows = rows; cx.notify(); }
       })
       .children(cells.map(tile))
@@ -365,14 +557,66 @@ export default class Aquarium extends View {
       .children(foodLabels)
       .when(!list.length, (el) => el.child(div().absolute().left(16).top(16).text_size(12).text_color(t.dim).child("The tank is empty. Start an agent and a shark swims in.")));
 
+    const dockOpen = current && this.openDocks.has(key);
+    const { rows: dockRows, reviewCount, changesCount } = dockPullRequests(prs.items);
+    const dockPill = (label, color) => div().flex_none().px(6).py(2).rounded(4).bg(t.surface)
+      .text_color(color).text_size(10).child(label);
+    const boatTint = changesCount ? t.blocked : reviewCount ? t.done : t.accent;
+    const showBoat = Boolean(model.space) && prs.state === "ready" && dockRows.length > 0;
+    const pullRequestBoat = showBoat ? h_flex().id("review-boat").flex_none().h(36).px(8).gap(8).rounded(5)
+      .items_center().cursor_pointer().hover((el) => el.bg(t.hover))
+      .on_click((_e, cx) => { this.toggleReviewDock(key); cx.notify(); })
+      .child(v_flex().font_family("JetBrains Mono").text_size(9).line_height(1).text_color(boatTint)
+        .child(div().whitespace_nowrap().child("\u00a0\u00a0\u00a0\u00a0|\\"))
+        .child(div().whitespace_nowrap().child("____|_\\___"))
+        .child(div().whitespace_nowrap().child("\\________/")))
+      .child(div().text_size(11).text_color(boatTint).child(`${dockRows.length} PR${dockRows.length === 1 ? "" : "s"}`))
+      .child(div().text_size(10).text_color(t.dim).child(dockOpen ? "\u25be" : "\u25b8")) : null;
+    const reviewDock = model.space && prs.state !== "unsupported" && dockOpen ? v_flex().flex_none().bg(t.chrome)
+      .border_t_1().border_color(t.border)
+      .child(h_flex().id("review-dock-toggle").h(32).px(12).gap(8).items_center().cursor_pointer()
+        .hover((el) => el.bg(t.hover))
+        .on_click((_e, cx) => { this.toggleReviewDock(key); cx.notify(); })
+        .child(div().font_family("JetBrains Mono").text_color(t.accent).text_size(12).child(dockOpen ? "\u25be" : "\u25b8"))
+        .child(div().flex_none().font_semibold().text_size(12).child("Review dock"))
+        .when(prs.state === "ready", (el) => el
+          .child(div().flex_none().text_size(11).text_color(t.muted).child(dockRows.length === 12 ? "12 shown" : `${dockRows.length} open`))
+          .when(changesCount > 0, (el) => el.child(dockPill(`Changes requested \u00b7 ${changesCount}`, t.blocked)))
+          .when(reviewCount > 0, (el) => el.child(dockPill(`Awaiting review \u00b7 ${reviewCount}`, t.done))))
+        .when(prs.state !== "ready", (el) => el.child(div().text_color(t.dim).text_size(11)
+          .child(prs.state === "loading" ? "Checking GitHub\u2026" : "GitHub unavailable"))))
+      .child(div().relative().h(dockRows.length ? Math.min(130, 8 + dockRows.length * 36) : 34).child(
+        v_flex().id("review-dock-scroll").absolute().inset_0().overflow_y_scroll().px(8).py(4)
+          .children(dockRows.map((pr) =>
+            h_flex().id(`dock-pr-${pr.number}`).h(36).flex_none().px(8).gap(9).items_center().rounded(5).cursor_pointer()
+              .hover((el) => el.bg(t.hover))
+              .on_click(() => this.openPr(key, pr))
+              .child(div().flex_none().font_family("JetBrains Mono").text_size(10.5).text_color(t.dim).child(`#${pr.number}`))
+              .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(12).child(pr.title))
+              .child(dockPill(pullRequestStatus(pr.state), prTint(t, pr)))
+              .child(div().flex_none().text_color(t.accent).text_size(11).child("\u2197"))))
+          .when(!dockRows.length, (el) => el.child(div().px(8).py(4).truncate().text_color(t.dim).text_size(11)
+            .child(prs.note || "Checking GitHub\u2026"))))) : null;
+
     return v_flex().id("aquarium").size_full().bg(t.background).text_color(t.foreground)
-      .child(h_flex().h(30).px(12).gap(8).items_center()
-        .child(div().font_family("JetBrains Mono").text_size(13).text_color(t.accent).child("\u224b\u224b the tank \u224b\u224b"))
-        .children(chips))
-      .child(tank)
+      .child(h_flex().flex_1().min_h(0).items_stretch()
+        .child(rail)
+        .child(v_flex().flex_1().min_w(0).min_h(0)
+          .child(h_flex().id("waterline").h(showBoat ? 38 : 28).px(10).items_center().gap(8)
+            .child(div().font_family("JetBrains Mono").text_size(12).text_color(t.accent).child("\u224b\u224b the tank \u224b\u224b"))
+            .child(div().text_color(t.dim).text_size(10.5).child(`${model.children.length} helpers`))
+            .child(div().flex_1())
+            .when(showBoat, (el) => el.child(pullRequestBoat))
+            .when(Boolean(model.space && prs.state === "unavailable"), (el) => el.child(div().id("review-unavailable")
+              .px(4).cursor_pointer().text_color(t.dim).text_size(10)
+              .on_click((_e, cx) => { this.toggleReviewDock(key); cx.notify(); }).child("GitHub unavailable")))
+            .when(current && Boolean(this.exposedTab), (el) => el.child(div().px(4).cursor_pointer().text_color(t.accent).text_size(10)
+              .on_click((_e, cx) => { if (readSpace().key === key) this.hideTab(); cx.notify(); }).child("Hide tab"))))
+          .child(tank)
+          .when(Boolean(reviewDock), (el) => el.child(reviewDock))))
       .child(h_flex().h(40).px(10).gap(8).items_center().border_t_1().border_color(t.border)
         .child(div().font_family("JetBrains Mono").text_size(13).text_color(t.accent).child("feed \u25b8"))
         .child(Input.new(this.input).flex_1().h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.surface).text_size(12.5))
-        .child(div().text_size(11.5).text_color(t.dim).child(`\u2192 ${this.target ?? "next hungry shark"}`)));
+        .child(div().text_size(11.5).text_color(t.dim).child(`\u2192 ${list.find((agent) => agent.address === this.target)?.label ?? "next hungry shark"}`)));
   }
 }
