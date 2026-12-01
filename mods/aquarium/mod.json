@@ -1,0 +1,4 @@
+{
+  "place": "none",
+  "palette": [{ "title": "Open the tank", "command": "tab.new", "args": { "name": "tank", "mod": "aquarium" }, "words": "aquarium sharks agents feed prompt" }]
+}
