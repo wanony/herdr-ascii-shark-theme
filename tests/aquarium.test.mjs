@@ -55,6 +55,7 @@ test("real helpers follow known native ancestors only, without ghosts, cycles or
 });
 
 const main = await readFile(new URL("../mods/aquarium/main.js", import.meta.url), "utf8");
+const { background: water } = JSON.parse(await readFile(new URL("../themes/aquarium.json", import.meta.url), "utf8"));
 const methodSource = main.replace(/^import .*;$/gm, "").replace("export default class Aquarium", "class Aquarium");
 
 function fakeElement() {
@@ -97,7 +98,7 @@ function harness() {
     View: class {},
     InputState: { new: () => ({ value: () => input, set_value: (s) => { input = s; }, on() {} }) },
     spaces: () => state.spaces, agents: () => state.agents, terminals: () => state.terms, panes: () => state.panes,
-    theme: () => new Proxy({}, { get: (_obj, key) => key === "working" ? "#00AACC" : "#0A1234" }),
+    theme: () => new Proxy({ background: water, working: "#00AACC" }, { get: (colors, key) => colors[key] ?? "#0A1234" }),
     div: fakeElement, h_flex: fakeElement, v_flex: fakeElement, Input: { new: fakeElement },
     hc: async (args) => { state.prompts.push(args); return { code: 0 }; },
     run: (name, args) => state.run.push({ name, args }),
@@ -129,12 +130,13 @@ function drawnTiles(app, predicate) {
 }
 
 const biteTeeth = (app) => drawnTiles(app, (ch, style) => ch === "^" && style.text_color === "#fff1ee");
-const redSparks = (app) => drawnTiles(app, (ch, style) => "*!+".includes(ch) && /^#ff(2445|adb9)$/.test(style.text_color));
-const redDrift = (app) => drawnTiles(app, (ch, style) => {
-  if (ch !== ".") return false;
-  const [red, green, blue] = style.text_color.slice(1).match(/../g).map((rgb) => Number.parseInt(rgb, 16));
-  return red > green * 2 && red > blue;
+const channels = (hex) => hex.slice(1).match(/../g).map((rgb) => Number.parseInt(rgb, 16));
+const redTiles = (app) => drawnTiles(app, (ch, style) => {
+  if (ch === "^" || ch === "=") return false;
+  const [red, green, blue] = channels(style.text_color);
+  return red > Math.max(green, blue) + 8;
 });
+const brightestRed = (tiles) => Math.max(...tiles.map(({ style }) => channels(style.text_color)[0]));
 
 test("only eating the pellet snaps the mouth and sends a prompt once", () => {
   const { state, app, current } = harness();
@@ -146,24 +148,30 @@ test("only eating the pellet snaps the mouth and sends a prompt once", () => {
   const tick = () => app.step(model, 0.083, now += 83);
   tick();
   assert.equal(biteTeeth(app).length, 0);
-  assert.equal(redSparks(app).length, 0);
+  assert.equal(redTiles(app).length, 0);
   assert.deepEqual(state.prompts, []);
 
   pose(app, 43, 9);
   for (let i = 0; i < 6; i++) tick();
   assert.deepEqual(state.prompts.map((args) => Array.from(args)), [["send", "alpha", "Feed Alpha"]]);
   assert.equal(biteTeeth(app).length, 2);
-  const sparks = redSparks(app);
-  assert(sparks.length >= 4);
-  assert(sparks.every(({ style }) => style.left > 39 * 14 && style.left < 49 * 14));
+  const snap = redTiles(app);
+  assert(snap.length >= 4);
+  assert(snap.every(({ style }) => style.left > 39 * 14 && style.left < 49 * 14));
 
+  pose(app, 62, 9);
   for (let i = 0; i < 3; i++) tick();
   assert.equal(biteTeeth(app).length, 0);
-  assert.equal(redSparks(app).length, 0);
-  const drift = redDrift(app);
-  assert(drift.length > 0 && drift.length <= 4);
-  for (let i = 0; i < 5; i++) tick();
-  assert.equal(redDrift(app).length, 0);
+  const drift = redTiles(app);
+  assert(drift.length > 0);
+  assert(brightestRed(drift) < brightestRed(snap));
+  for (let i = 0; i < 7; i++) tick();
+  const tail = redTiles(app);
+  assert(tail.length > 0, "the bite cloud should still be red after about 0.8s");
+  assert(brightestRed(tail) < brightestRed(drift));
+  assert(tail.every(({ style }) => style.left > 39 * 14 && style.left < 49 * 14));
+  for (let i = 0; i < 6; i++) tick();
+  assert.equal(redTiles(app).length, 0);
   assert.equal(state.prompts.length, 1);
 });
 
@@ -180,8 +188,7 @@ test("the six-second feed fallback sends once without a phantom chomp", () => {
     if (i < 73) continue;
     assert.deepEqual(state.prompts.map((args) => Array.from(args)), [["send", "alpha", "Fallback feed"]]);
     assert.equal(biteTeeth(app).length, 0);
-    assert.equal(redSparks(app).length, 0);
-    assert.equal(redDrift(app).length, 0);
+    assert.equal(redTiles(app).length, 0);
   }
 });
 
