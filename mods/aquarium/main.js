@@ -6,7 +6,7 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { agents, spaces, terminals, panes, theme, hc, notify, settings, window, run, checking, exec } from "herdr";
 import { sameRoot, spaceModel, statusLabel } from "./space-model.js";
-import { loadPullRequests, openPullRequest } from "./pull-requests.js";
+import { dockPullRequests, loadPullRequests, openPullRequest, pullRequestStatus } from "./pull-requests.js";
 
 const CELL = 14; // px, square tiles
 const TICK = 83; // ms, about 12 fps
@@ -47,7 +47,6 @@ const mix = (a, b, t) => {
 const readSpace = () => spaceModel(spaces(), agents(), terminals(), panes());
 const projectLabel = (project) => project?.name || "No project selected";
 const sessionTint = (t, state) => t[state] ?? t.dim;
-const prLabel = (pr) => ({ draft: "Draft", review: "Review", changes: "Changes", approved: "Approved", open: "Open" }[pr.state] ?? "Open");
 const prTint = (t, pr) => ({ draft: t.dim, review: t.done, changes: t.blocked, approved: t.working }[pr.state] ?? t.accent);
 
 const angleTo = (from, to) => Math.atan2(to.y - from.y, to.x - from.x);
@@ -83,6 +82,7 @@ export default class Aquarium extends View {
     this.project = readSpace();
     this.prState = { state: "loading", items: [], note: "" };
     this.prGeneration = 0;
+    this.openDocks = new Set();
     this.nextPrAt = 0;
     this.syncSharks(this.project.roots);
     if (!checking()) run("layout.hide", { id: "chat" });
@@ -154,6 +154,13 @@ export default class Aquarium extends View {
         this.prState = { state: "unavailable", items: [], note: "Could not load pull requests." };
       }
     });
+  }
+
+  toggleReviewDock(key) {
+    if (!key || readSpace().key !== key) return;
+    if (this.openDocks.delete(key)) return;
+    this.openDocks.add(key);
+    if (this.openDocks.size > 24) this.openDocks.delete(this.openDocks.values().next().value);
   }
 
   openPr(project, pr) {
@@ -315,7 +322,7 @@ export default class Aquarium extends View {
   }
 
   // Every occupied cell: { bg, fg, ch, z }. The nearest thing (highest z) wins a cell.
-  paint(list, children, pullRequests, project) {
+  paint(list, children, project) {
     const t = theme();
     const bg = rgb(t.background);
     const { cols, rows } = this;
@@ -415,17 +422,6 @@ export default class Aquarium extends View {
       put(x - forward, y, shark.z + 1.2, { fg: tint, ch: forward > 0 ? ">" : "<" });
     }
 
-    const buoys = pullRequests.map((pr, index) => {
-      // Stable berths avoid mixing metadata from one PR with a newly sorted dock.
-      const phase = hash(pr.number, 19);
-      const x = (0.15 + (index % 4) * 0.23 + phase * 0.04) * cols;
-      const y = (0.24 + Math.floor(index / 4) * 0.25 + phase * 0.07) * rows;
-      const color = prTint(t, pr);
-      put(x, y - 1, 6.8, { fg: color, ch: "|" });
-      put(x, y, 6.8, { bg: mix(bg, rgb(color), 0.3), fg: color, ch: "o" });
-      return { x, y, label: `#${pr.number}`, color };
-    });
-
     const warm = rgb(t.done);
     const accent = rgb(t.accent);
     const feeding = this.pellets.some((p) => p.stage === "fly");
@@ -447,7 +443,7 @@ export default class Aquarium extends View {
         for (let i = 0; i < 6; i++) put(p.at.x + Math.cos(i) * p.t * 6, p.at.y + Math.sin(i) * p.t * 4, 7, { fg: mix(bg, warm, 1 - p.t * 2), ch: "*" });
       }
     }
-    return { cells: [...cells.values()], buoys };
+    return [...cells.values()];
   }
 
   render() {
@@ -456,7 +452,7 @@ export default class Aquarium extends View {
     const { roots: list, key } = model;
     const current = key === this.project.key;
     const prs = current ? this.prState : { state: "loading", items: [], note: "" };
-    const { cells, buoys } = this.paint(current ? list : [], current ? model.children : [], prs.items, key);
+    const cells = this.paint(current ? list : [], current ? model.children : [], key);
     const tile = (c) => h_flex().absolute().left(c.x * CELL).top(c.y * CELL).w(CELL - 1).h(CELL - 1).rounded(3).justify_center()
       .when(Boolean(c.bg), (el) => el.bg(c.bg)).when(Boolean(c.ch), (el) => el.text_color(c.fg).child(c.ch));
 
@@ -499,13 +495,6 @@ export default class Aquarium extends View {
         .child(div().truncate().child(agent.label))
         .child(div().text_size(10).child("Ended / history unavailable"))
         .when(Boolean(agent.task), (el) => el.child(div().truncate().text_size(10).child(agent.task))));
-    const prRows = prs.items.map((pr) =>
-      v_flex().id(`pr-${pr.number}`).px(8).py(6).gap(2).rounded(6).cursor_pointer()
-        .hover((el) => el.bg(t.hover))
-        .on_click(() => this.openPr(key, pr))
-        .child(h_flex().gap(6).items_center().text_size(10.5).text_color(prTint(t, pr))
-          .child(`#${pr.number} \u00b7 ${prLabel(pr)}`).child(div().flex_1()).child("\u2197"))
-        .child(div().font_semibold().text_size(11).truncate().child(pr.title)));
     const rail = v_flex().id("aquarium-session-rail").w(164).flex_none().min_h(0).bg(t.chrome).border_r_1().border_color(t.border)
       .child(v_flex().px(12).py(9).gap(2).border_b_1().border_color(t.border)
         .child(div().text_size(10).text_color(t.dim).child("PROJECT"))
@@ -518,11 +507,7 @@ export default class Aquarium extends View {
           .when(tabRows.length > 0, (el) => el
             .child(div().px(8).pt(6).text_color(t.dim).text_size(10).child("PROJECT TABS")).children(tabRows))
           .when(ended.length > 0, (el) => el
-            .child(div().px(8).pt(6).text_color(t.dim).text_size(10).child("ENDED")).children(ended))
-          .child(div().mx(6).mt(8).px(2).pt(7).pb(2).border_t_1().border_color(t.border).text_color(t.dim).text_size(10).child("PULL REQUESTS"))
-          .children(prRows)
-          .when(!prRows.length, (el) => el.child(div().px(8).py(5).text_color(t.dim).text_size(11)
-            .child(prs.note || (checking() || !model.space ? "No project selected." : "Checking GitHub\u2026"))))));
+            .child(div().px(8).pt(6).text_color(t.dim).text_size(10).child("ENDED")).children(ended))));
 
     const tank = div().id("water").relative().cursor_pointer()
       .on_mouse_down("left", (e, cx) => { this.select(this.sharkAt(e), key); cx.notify(); }).flex_1().min_h(0).overflow_hidden().font_family("JetBrains Mono").text_size(10.5)
@@ -534,20 +519,65 @@ export default class Aquarium extends View {
       .children(cells.map(tile))
       .children(labels)
       .children(foodLabels)
-      .children(buoys.map((buoy) => div().absolute().left(buoy.x * CELL + 14).top(buoy.y * CELL)
-        .text_size(10).text_color(buoy.color).whitespace_nowrap().child(buoy.label)))
       .when(!list.length, (el) => el.child(div().absolute().left(16).top(16).text_size(12).text_color(t.dim).child("The tank is empty. Start an agent and a shark swims in.")));
+
+    const dockOpen = current && this.openDocks.has(key);
+    const { rows: dockRows, reviewCount, changesCount } = dockPullRequests(prs.items);
+    const dockPill = (label, color) => div().flex_none().px(6).py(2).rounded(4).bg(t.surface)
+      .text_color(color).text_size(10).child(label);
+    const boatTint = changesCount ? t.blocked : reviewCount ? t.done : t.accent;
+    const showBoat = Boolean(model.space) && prs.state === "ready" && dockRows.length > 0;
+    const pullRequestBoat = showBoat ? h_flex().id("review-boat").flex_none().h(36).px(8).gap(8).rounded(5)
+      .items_center().cursor_pointer().hover((el) => el.bg(t.hover))
+      .on_click((_e, cx) => { this.toggleReviewDock(key); cx.notify(); })
+      .child(v_flex().font_family("JetBrains Mono").text_size(9).line_height(1).text_color(boatTint)
+        .child(div().whitespace_nowrap().child("\u00a0\u00a0\u00a0\u00a0|\\"))
+        .child(div().whitespace_nowrap().child("____|_\\___"))
+        .child(div().whitespace_nowrap().child("\\________/")))
+      .child(div().text_size(11).text_color(boatTint).child(`${dockRows.length} PR${dockRows.length === 1 ? "" : "s"}`))
+      .child(div().text_size(10).text_color(t.dim).child(dockOpen ? "\u25be" : "\u25b8")) : null;
+    const reviewDock = model.space && prs.state !== "unsupported" && dockOpen ? v_flex().flex_none().bg(t.chrome)
+      .border_t_1().border_color(t.border)
+      .child(h_flex().id("review-dock-toggle").h(32).px(12).gap(8).items_center().cursor_pointer()
+        .hover((el) => el.bg(t.hover))
+        .on_click((_e, cx) => { this.toggleReviewDock(key); cx.notify(); })
+        .child(div().font_family("JetBrains Mono").text_color(t.accent).text_size(12).child(dockOpen ? "\u25be" : "\u25b8"))
+        .child(div().flex_none().font_semibold().text_size(12).child("Review dock"))
+        .when(prs.state === "ready", (el) => el
+          .child(div().flex_none().text_size(11).text_color(t.muted).child(dockRows.length === 12 ? "12 shown" : `${dockRows.length} open`))
+          .when(changesCount > 0, (el) => el.child(dockPill(`Changes requested \u00b7 ${changesCount}`, t.blocked)))
+          .when(reviewCount > 0, (el) => el.child(dockPill(`Awaiting review \u00b7 ${reviewCount}`, t.done))))
+        .when(prs.state !== "ready", (el) => el.child(div().text_color(t.dim).text_size(11)
+          .child(prs.state === "loading" ? "Checking GitHub\u2026" : "GitHub unavailable"))))
+      .child(div().relative().h(dockRows.length ? Math.min(130, 8 + dockRows.length * 36) : 34).child(
+        v_flex().id("review-dock-scroll").absolute().inset_0().overflow_y_scroll().px(8).py(4)
+          .children(dockRows.map((pr) =>
+            h_flex().id(`dock-pr-${pr.number}`).h(36).flex_none().px(8).gap(9).items_center().rounded(5).cursor_pointer()
+              .hover((el) => el.bg(t.hover))
+              .on_click(() => this.openPr(key, pr))
+              .child(div().flex_none().font_family("JetBrains Mono").text_size(10.5).text_color(t.dim).child(`#${pr.number}`))
+              .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(12).child(pr.title))
+              .child(dockPill(pullRequestStatus(pr.state), prTint(t, pr)))
+              .child(div().flex_none().text_color(t.accent).text_size(11).child("\u2197"))))
+          .when(!dockRows.length, (el) => el.child(div().px(8).py(4).truncate().text_color(t.dim).text_size(11)
+            .child(prs.note || "Checking GitHub\u2026"))))) : null;
 
     return v_flex().id("aquarium").size_full().bg(t.background).text_color(t.foreground)
       .child(h_flex().flex_1().min_h(0).items_stretch()
         .child(rail)
         .child(v_flex().flex_1().min_w(0).min_h(0)
-          .child(h_flex().h(28).px(10).items_center().gap(8)
+          .child(h_flex().id("waterline").h(showBoat ? 38 : 28).px(10).items_center().gap(8)
             .child(div().font_family("JetBrains Mono").text_size(12).text_color(t.accent).child("\u224b\u224b the tank \u224b\u224b"))
             .child(div().text_color(t.dim).text_size(10.5).child(`${model.children.length} helpers`))
+            .child(div().flex_1())
+            .when(showBoat, (el) => el.child(pullRequestBoat))
+            .when(Boolean(model.space && prs.state === "unavailable"), (el) => el.child(div().id("review-unavailable")
+              .px(4).cursor_pointer().text_color(t.dim).text_size(10)
+              .on_click((_e, cx) => { this.toggleReviewDock(key); cx.notify(); }).child("GitHub unavailable")))
             .when(current && Boolean(this.exposedTab), (el) => el.child(div().px(4).cursor_pointer().text_color(t.accent).text_size(10)
               .on_click((_e, cx) => { if (readSpace().key === key) this.hideTab(); cx.notify(); }).child("Hide tab"))))
-          .child(tank)))
+          .child(tank)
+          .when(Boolean(reviewDock), (el) => el.child(reviewDock))))
       .child(h_flex().h(40).px(10).gap(8).items_center().border_t_1().border_color(t.border)
         .child(div().font_family("JetBrains Mono").text_size(13).text_color(t.accent).child("feed \u25b8"))
         .child(Input.new(this.input).flex_1().h(28).px(8).rounded(6).border_1().border_color(t.input).bg(t.surface).text_size(12.5))

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { githubRepository, loadPullRequests, openPullRequest } from "../mods/aquarium/pull-requests.js";
+import { dockPullRequests, githubRepository, loadPullRequests, openPullRequest, pullRequestStatus } from "../mods/aquarium/pull-requests.js";
 for (const remote of ["https://github.com/org/repo.git", "git@github.com:org/repo.git", "ssh://git@github.com:22/org/repo.git", "https://github.com/org/repo/"]) {
   assert.equal(githubRepository(remote), "org/repo");
 }
@@ -29,3 +29,15 @@ for (const url of ["https://example.com/org/repo/pull/2","https://github.com/org
   assert.equal(await openPullRequest(()=>{throw Error("must not run")},{number:2,url}),false);
 }
 console.log("PR adapter fixtures passed: origin pinning, local-only scope, review/draft labels, failures and safe link opening.");
+
+const mockRows = ["draft", "open", "review", "approved", "review", "changes", "future"]
+  .map((state, i) => ({ number: i + 1, state }));
+const dock = dockPullRequests(mockRows);
+assert.deepEqual(dock.rows.map(pr => pr.number), [6, 5, 3, 4, 7, 2, 1]);
+assert.equal(dock.changesCount, 1);
+assert.equal(dock.reviewCount, 2);
+assert.deepEqual(mockRows.map(pr => pr.number), [1, 2, 3, 4, 5, 6, 7]);
+assert.deepEqual(dockPullRequests([]), { rows: [], changesCount: 0, reviewCount: 0 });
+assert.equal(pullRequestStatus("changes"), "Changes requested");
+assert.equal(pullRequestStatus("review"), "Awaiting review");
+assert.equal(pullRequestStatus("future"), "Open");

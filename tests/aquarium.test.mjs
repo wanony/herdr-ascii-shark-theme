@@ -4,6 +4,8 @@ import { test } from "node:test";
 import vm from "node:vm";
 import { projectKey, sameRoot, spaceModel, statusLabel } from "../mods/aquarium/space-model.js";
 
+import { dockPullRequests, pullRequestStatus } from "../mods/aquarium/pull-requests.js";
+
 const space = (id, active, folder = "/src/" + id) => ({ id, active, folder, machine: null, tabs: [] });
 const agent = (address, space, status, extra = {}) => ({ address, space, status, tab_index: 2, program: { name: "OpenCode" }, ...extra });
 const term = (address, parent = null, state = "live", status = "idle") => ({ address, parent, state, status });
@@ -65,6 +67,8 @@ function fakeElement() {
       if (name === "when") return (condition, callback) => condition ? callback(commands) : commands;
       if (name === "id") return (id) => { node.id = id; return commands; };
       if (name === "nodeId") return node.id;
+      if (name === "on_click") return (handler) => { node.click = handler; return commands; };
+      if (name === "click") return node.click;
       return () => commands;
     },
   });
@@ -73,6 +77,15 @@ function fakeElement() {
 
 function visibleText(node) {
   return typeof node === "string" ? [node] : (node?.values ?? []).flatMap(visibleText);
+}
+
+function findElement(node, id) {
+  if (node?.nodeId === id) return node;
+  for (const child of node?.values ?? []) {
+    const found = findElement(child, id);
+    if (found) return found;
+  }
+  return null;
 }
 
 function harness() {
@@ -91,7 +104,7 @@ function harness() {
     exec: () => {},
     loadPullRequests: async (_exec, project) => new Promise((resolve) => state.pending.push({ project, resolve })),
     openPullRequest: async (_exec, pr) => { state.opened.push(pr); return true; },
-    spaceModel, sameRoot, statusLabel,
+    spaceModel, sameRoot, statusLabel, dockPullRequests, pullRequestStatus,
   });
   const app = new Scope();
   app.init(null, { timer: { every() {} } });
@@ -207,4 +220,34 @@ test("scoped ended root metadata appears separately, never as a shark or live co
   app.select("exited-here", model.key);
   assert.equal(state.run.length, 1);
   assert.equal(app.target, null);
+});
+
+test("one project boat toggles a sorted review dock without leaking to another Space", () => {
+  const { state, app, current, chooseSpace } = harness();
+  const a = current().key;
+  const sample = [
+    { number: 5, title: "Draft title", state: "draft" },
+    { number: 8, title: "Review title", state: "review" },
+    { number: 2, title: "Changes title", state: "changes" },
+  ];
+  app.prState = { state: "ready", items: sample };
+  const closed = visibleText(app.render());
+  assert.equal(closed.filter((line) => line === "3 PRs").length, 1);
+  assert.equal(closed.includes("Changes title"), false);
+  findElement(app.render(), "review-boat").click(null, { notify() {} });
+  const open = visibleText(app.render());
+  assert.deepEqual(open.filter((line) => line.endsWith(" title")), ["Changes title", "Review title", "Draft title"]);
+  chooseSpace("b");
+  app.toggleReviewDock(a); // stale event must not close Project A
+  app.syncSpace(current());
+  assert.equal(visibleText(app.render()).includes("3 PRs"), false);
+  assert.equal(visibleText(app.render()).includes("Changes title"), false);
+  chooseSpace("a");
+  app.syncSpace(current());
+  app.prState = { state: "ready", items: sample };
+  assert.equal(visibleText(app.render()).includes("Changes title"), true);
+  app.toggleReviewDock(a);
+  assert.equal(visibleText(app.render()).includes("Changes title"), false);
+  app.prState = { state: "ready", items: [] };
+  assert.equal(visibleText(app.render()).includes("0 PRs"), false);
 });

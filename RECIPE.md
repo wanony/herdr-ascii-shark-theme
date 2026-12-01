@@ -9,11 +9,11 @@ Your agents swim as ASCII sharks in a top-down tank that fills the work area. Ea
 - **Left:** Herdr's Space picker. Selecting a Space selects the project for the aquarium. Other layouts keep their original global agent lists.
 - **Top:** the tab bar, 42px.
 - **Work area:** the tank, filling the space, with 10px radius and a 1px `border` outline.
-  - The persistent in-tank rail shows the current Space, its root agent sessions and open pull requests. Sessions needing you come first; each row has a label and status, including Waiting. Use the rail to open chats even when a shark is partly offscreen. Project Tabs opens retained tabs or shells alongside the tank. Ended agent metadata is listed separately only when Herdr retains it and identifies it as part of that Space; no restart or history access is implied.
+  - The persistent in-tank rail shows the current Space and its root agent sessions. Sessions needing you come first; each row has a label and status, including Waiting. Use the rail to open chats even when a shark is partly offscreen. Project Tabs opens retained tabs or shells alongside the tank. Ended agent metadata is listed separately only when Herdr retains it and identifies it as part of that Space; no restart or history access is implied.
   - Water header, 28px: `≋≋ the tank ≋≋` and the number of real helpers.
   - Water: the theme `background`, divided into 14px square cells. Tiles are 13px squares with a 3px radius, glyphs in JetBrains Mono 10.5.
   - Feeder: `[≡]` tiles at the top centre, brighter while a pellet is in flight.
-  - Baitfish: about 26 dim `-` glyphs drifting as a school. Unlike the background particles, two-character fish have the status tint of a real active child terminal and follow its root shark. Fixed `#number` buoys represent open PRs.
+  - Baitfish: about 26 dim `-` glyphs drifting as a school. Unlike the background particles, two-character fish have the status tint of a real active child terminal and follow its root shark.
   - Feed row, 40px: `feed ▸`, a text input, and `→ <target>` (or `next hungry shark`).
 - **Chat panel:** hidden by default. When open it sits right of the tank, 720px (360 to 1400), 10px radius, `border` outline turning `accent` on focus, showing the selected agent's live terminal.
 - **Bottom:** the status bar, 28px.
@@ -32,7 +32,7 @@ Your agents swim as ASCII sharks in a top-down tank that fills the work area. Ea
 - **Feeding:** Enter in the feed box picks the open shark, else the first idle or done one, else the first agent. A `•` pellet flies 0.5s from the feeder to a point 9 cells ahead of that shark, splashes in a `°` ring (0.45s), then sinks. The shark hunts it, and when its head comes within 1.6 cells the pellet bursts into `*` crumbs and the prompt goes to the agent with `hc send`. If it isn't eaten within 6s it is sent anyway. The prompt text trails the pellet in `done` colour.
 - **Prompts typed straight into an agent** drop an empty pellet too, whenever an agent goes to `working` from any other status.
 - **Clicking:** click a shark or its session row to open its live chat beside the tank. Click it again, or click empty water, to close. The rail stays visible. Switching Spaces closes the previous chat and scopes the tank immediately. Any queued unsent feed becomes a draft in the old Space and is never sent after switching; reopening that Space restores the draft.
-- **Pull requests:** the rail and buoys show up to 12 open PRs (including drafts) for the selected local Space's GitHub origin. The rail entry opens its GitHub page. Non-GitHub, remote, unconfigured and failed loads show an explicit message. Polls are once per minute while visible and immediately on project changes; stale results from the other Space are ignored.
+- **Pull requests:** one ASCII sailboat at the waterline represents the current project’s PRs without placing markers in the water. It appears for projects with open PRs and tints coral for changes requested, gold for awaiting review, otherwise teal. Click it to open the Review dock beneath the tank, which displays up to 12 open PRs (including drafts) for the selected local Space's GitHub origin. Expand to see PR titles, numbers and review status; changes requested come first, followed by awaiting review. Click a row to open its GitHub page. The dock starts collapsed and remembers its expanded state per Space while the view is open. Non-GitHub and remote Spaces have no dock; a GitHub lookup failure has its own status. Polls are once per minute while visible and immediately on project changes; stale results from the other Space are ignored.
 - **Baitfish** scatter from any shark head within 6 cells.
 - **Pausing:** the tank redraws about 12 times a second and pauses while the window is minimised.
 
@@ -68,5 +68,5 @@ Your agents swim as ASCII sharks in a top-down tank that fills the work area. Ea
 - With one agent running, a tiled shark curves and wags across the tank, and two screenshots half a second apart differ.
 - An agent waiting on a prompt shows a coral shark against the side glass, and an agent that finished shows a yellow one.
 - Typing a prompt and pressing Enter shows pellet, splash and chase, then crumbs, and the agent receives the prompt.
-- Both shark and session-row clicks open the same terminal. Switching Spaces removes old sharks, fish, and PR buoys and preserves unsent input only as an old-Space draft.
-- Real native child terminals appear as fish. A GitHub-backed Space shows PR buoys and the rail links open the corresponding pages.
+- Both shark and session-row clicks open the same terminal. Switching Spaces removes old sharks, fish, and PR rows and preserves unsent input only as an old-Space draft.
+- Real native child terminals appear as fish. A GitHub-backed Space with open PRs shows one sailboat at the waterline. Clicking it reveals sorted PRs and links to GitHub in the dock; no PR marks are drawn among the sharks.

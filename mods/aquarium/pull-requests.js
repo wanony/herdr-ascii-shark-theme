@@ -52,3 +52,20 @@ export async function openPullRequest(exec, pr) {
     return false;
   }
 }
+
+const reviewOrder = ["changes", "review", "approved", "open", "draft"];
+export const pullRequestStatus = (state) => ({
+  changes: "Changes requested", review: "Awaiting review", approved: "Approved", open: "Open", draft: "Draft",
+}[state] ?? "Open");
+
+export function dockPullRequests(items) {
+  const priority = (pr) => {
+    const index = reviewOrder.indexOf(pr.state);
+    return index === -1 ? reviewOrder.indexOf("open") : index;
+  };
+  return {
+    rows: items.slice().sort((a, b) => priority(a) - priority(b) || b.number - a.number),
+    reviewCount: items.filter((pr) => pr.state === "review").length,
+    changesCount: items.filter((pr) => pr.state === "changes").length,
+  };
+}
