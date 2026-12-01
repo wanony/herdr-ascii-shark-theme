@@ -58,7 +58,7 @@ const main = await readFile(new URL("../mods/aquarium/main.js", import.meta.url)
 const methodSource = main.replace(/^import .*;$/gm, "").replace("export default class Aquarium", "class Aquarium");
 
 function fakeElement() {
-  const node = { values: [] };
+  const node = { values: [], style: {} };
   const commands = new Proxy(node, {
     get(_obj, name) {
       if (name === "values") return node.values;
@@ -69,6 +69,8 @@ function fakeElement() {
       if (name === "nodeId") return node.id;
       if (name === "on_click") return (handler) => { node.click = handler; return commands; };
       if (name === "click") return node.click;
+      if (name === "style") return node.style;
+      if (name === "left" || name === "text_color") return (value) => { node.style[name] = value; return commands; };
       return () => commands;
     },
   });
@@ -112,6 +114,76 @@ function harness() {
   const chooseSpace = (id) => { state.spaces = state.spaces.map((s) => ({ ...s, active: s.id === id })); };
   return { state, app, current, chooseSpace };
 }
+
+function pose(app, x, y) {
+  const shark = app.sharks.get("alpha");
+  shark.head = { x, y };
+  shark.heading = 0;
+  shark.phase = 0;
+  shark.nodes = shark.nodes.map((_, i) => ({ x: x - i, y }));
+}
+
+function drawnTiles(app, predicate) {
+  return findElement(app.render(), "water").values.filter((tile) => typeof tile?.style?.text_color === "string"
+    && typeof tile.values[0] === "string" && predicate(tile.values[0], tile.style));
+}
+
+const biteTeeth = (app) => drawnTiles(app, (ch, style) => ch === "^" && style.text_color === "#fff1ee");
+const redSparks = (app) => drawnTiles(app, (ch, style) => "*!+".includes(ch) && /^#ff(2445|adb9)$/.test(style.text_color));
+const redDrift = (app) => drawnTiles(app, (ch, style) => {
+  if (ch !== ".") return false;
+  const [red, green, blue] = style.text_color.slice(1).match(/../g).map((rgb) => Number.parseInt(rgb, 16));
+  return red > green * 2 && red > blue;
+});
+
+test("only eating the pellet snaps the mouth and sends a prompt once", () => {
+  const { state, app, current } = harness();
+  pose(app, 35, 9);
+  const model = current();
+  app.input.set_value("Feed Alpha");
+  app.feedFromInput();
+  let now = 0;
+  const tick = () => app.step(model, 0.083, now += 83);
+  tick();
+  assert.equal(biteTeeth(app).length, 0);
+  assert.equal(redSparks(app).length, 0);
+  assert.deepEqual(state.prompts, []);
+
+  pose(app, 43, 9);
+  for (let i = 0; i < 6; i++) tick();
+  assert.deepEqual(state.prompts.map((args) => Array.from(args)), [["send", "alpha", "Feed Alpha"]]);
+  assert.equal(biteTeeth(app).length, 2);
+  const sparks = redSparks(app);
+  assert(sparks.length >= 4);
+  assert(sparks.every(({ style }) => style.left > 39 * 14 && style.left < 49 * 14));
+
+  for (let i = 0; i < 3; i++) tick();
+  assert.equal(biteTeeth(app).length, 0);
+  assert.equal(redSparks(app).length, 0);
+  const drift = redDrift(app);
+  assert(drift.length > 0 && drift.length <= 4);
+  for (let i = 0; i < 5; i++) tick();
+  assert.equal(redDrift(app).length, 0);
+  assert.equal(state.prompts.length, 1);
+});
+
+test("the six-second feed fallback sends once without a phantom chomp", () => {
+  const { state, app, current } = harness();
+  pose(app, 55, 9);
+  app.input.set_value("Fallback feed");
+  app.feedFromInput();
+  const model = current();
+  for (let i = 1; i <= 80; i++) {
+    pose(app, 20, 9);
+    app.step(model, 0.083, 83 * i);
+    if (i === 72) assert.deepEqual(state.prompts, []);
+    if (i < 73) continue;
+    assert.deepEqual(state.prompts.map((args) => Array.from(args)), [["send", "alpha", "Fallback feed"]]);
+    assert.equal(biteTeeth(app).length, 0);
+    assert.equal(redSparks(app).length, 0);
+    assert.equal(redDrift(app).length, 0);
+  }
+});
 
 test("rail and shark source opens only a live root in the selected Space", () => {
   const { state, app, current, chooseSpace } = harness();

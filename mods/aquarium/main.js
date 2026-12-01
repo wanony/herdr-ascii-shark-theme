@@ -15,6 +15,9 @@ const RAMP = ":;t%SX8#@";
 const EDGE = ".',`";
 const PR_INTERVAL = 60_000;
 const SEND_AFTER = 6000; // send anyway if the food isn't eaten by then (tank hidden, say)
+const CHOMP_SNAP = 0.19;
+const CHOMP_FADE = 0.48;
+const BITE_RED = [255, 36, 69];
 
 // How each agent status swims: cells per second, turn rate, depth to settle at.
 const SWIM = {
@@ -52,6 +55,38 @@ const prTint = (t, pr) => ({ draft: t.dim, review: t.done, changes: t.blocked, a
 const angleTo = (from, to) => Math.atan2(to.y - from.y, to.x - from.x);
 const wrapAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const localPoint = (origin, tx, ty, along, across) => ({
+  x: origin.x + tx * along - ty * across,
+  y: origin.y + ty * along + tx * across,
+});
+
+function paintChomp(put, pellet, shark, bg) {
+  if (!pellet.bite) return;
+  const { bite, t } = pellet;
+  const tx = Math.cos(bite.heading), ty = Math.sin(bite.heading);
+  const snapping = t < CHOMP_SNAP;
+  if (snapping && shark) {
+    const opening = t < 0.1 ? 1.45 : 0.85;
+    const jaw = mix(bg, BITE_RED, 0.67);
+    const mouth = localPoint(shark.head, tx, ty, 0.7, 0);
+    put(mouth.x, mouth.y, 8.2, { bg: "#370914", fg: "#ffc9ce", ch: "=" });
+    for (const side of [-1, 1]) {
+      const tooth = localPoint(shark.head, tx, ty, 1.3, side * opening);
+      put(tooth.x, tooth.y, 8.3, { bg: jaw, fg: "#fff1ee", ch: "^" });
+    }
+  }
+  const rays = snapping ? 9 : 4;
+  for (let i = 0; i < rays; i++) {
+    const a = i * 2.399963;
+    const radius = 2.25 + t * (3 + 5 * hash(pellet.id, i));
+    const spark = localPoint(bite, tx, ty, 1.2 + Math.cos(a) * radius, Math.sin(a) * radius * 0.8);
+    put(spark.x, spark.y, 7.5, {
+      bg: snapping && i % 3 === 0 ? mix(bg, BITE_RED, 0.42) : undefined,
+      fg: snapping ? (i % 3 === 0 ? "#ffadb9" : "#ff2445") : mix(bg, BITE_RED, 0.55 * (1 - t / CHOMP_FADE)),
+      ch: snapping ? "*!+"[i % 3] : ".",
+    });
+  }
+}
 
 // Body half-width along the spine, u = 0 at the nose, 1 at the tail.
 const girth = (u) => Math.max(0.3, Math.sin(Math.PI * Math.pow(u, 0.55)));
@@ -259,7 +294,7 @@ export default class Aquarium extends View {
       else if (p.stage === "splash" && p.t > 0.45) { p.stage = "sink"; p.t = 0; }
       if (p.age > SEND_AFTER) this.send(p);
     }
-    this.pellets = this.pellets.filter((p) => !(p.stage === "eaten" && p.t > 0.5) && p.age < 15000);
+    this.pellets = this.pellets.filter((p) => !(p.stage === "eaten" && p.t >= CHOMP_FADE) && p.age < 15000);
 
     for (const a of list) this.swim(this.sharks.get(a.address), a.status, dt, now);
     this.school(dt);
@@ -302,6 +337,7 @@ export default class Aquarium extends View {
     if (food && dist(s.head, food.at) < 1.6) {
       food.stage = "eaten";
       food.t = 0;
+      food.bite = { ...s.head, heading: s.heading };
       this.send(food);
     }
   }
@@ -440,7 +476,7 @@ export default class Aquarium extends View {
       } else if (p.stage === "sink") {
         put(p.at.x, p.at.y, 0.9, { bg: mix(bg, warm, 0.2), fg: mix(bg, warm, 1 - Math.min(0.6, p.t / 8)), ch: "\u2022" });
       } else if (p.stage === "eaten") {
-        for (let i = 0; i < 6; i++) put(p.at.x + Math.cos(i) * p.t * 6, p.at.y + Math.sin(i) * p.t * 4, 7, { fg: mix(bg, warm, 1 - p.t * 2), ch: "*" });
+        paintChomp(put, p, this.sharks.get(p.address), bg);
       }
     }
     return [...cells.values()];
