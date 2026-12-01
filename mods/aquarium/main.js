@@ -16,8 +16,9 @@ const EDGE = ".',`";
 const PR_INTERVAL = 60_000;
 const SEND_AFTER = 6000; // send anyway if the food isn't eaten by then (tank hidden, say)
 const CHOMP_SNAP = 0.19;
-const CHOMP_FADE = 0.48;
+const CHOMP_FADE = 1.2;
 const BITE_RED = [255, 36, 69];
+const BLOOD_RED = [154, 23, 51];
 
 // How each agent status swims: cells per second, turn rate, depth to settle at.
 const SWIM = {
@@ -75,15 +76,19 @@ function paintChomp(put, pellet, shark, bg) {
       put(tooth.x, tooth.y, 8.3, { bg: jaw, fg: "#fff1ee", ch: "^" });
     }
   }
-  const rays = snapping ? 9 : 4;
-  for (let i = 0; i < rays; i++) {
-    const a = i * 2.399963;
-    const radius = 2.25 + t * (3 + 5 * hash(pellet.id, i));
-    const spark = localPoint(bite, tx, ty, 1.2 + Math.cos(a) * radius, Math.sin(a) * radius * 0.8);
-    put(spark.x, spark.y, 7.5, {
-      bg: snapping && i % 3 === 0 ? mix(bg, BITE_RED, 0.42) : undefined,
-      fg: snapping ? (i % 3 === 0 ? "#ffadb9" : "#ff2445") : mix(bg, BITE_RED, 0.55 * (1 - t / CHOMP_FADE)),
-      ch: snapping ? "*!+"[i % 3] : ".",
+  const progress = t / CHOMP_FADE;
+  const fade = Math.max(0, t - CHOMP_SNAP) / (CHOMP_FADE - CHOMP_SNAP);
+  const pigment = snapping ? BITE_RED : BLOOD_RED;
+  for (let i = 0; i < 13; i++) {
+    const edge = Math.sqrt(i / 13);
+    const angle = i * 2.399963 + hash(pellet.id, i) * 0.8;
+    const radius = edge * (2.35 + 1.65 * progress);
+    const drop = localPoint(bite, tx, ty, 0.8 + Math.cos(angle) * radius, Math.sin(angle) * radius * 0.72);
+    const density = (0.93 - edge * 0.45) * (1 - fade ** 1.6);
+    put(drop.x + progress * 0.45, drop.y - progress * 0.6, snapping ? 7.5 : 0.7, {
+      bg: mix(bg, pigment, density * 0.36),
+      fg: mix(bg, pigment, density),
+      ch: edge < 0.6 ? "\u00b7" : ".",
     });
   }
 }
